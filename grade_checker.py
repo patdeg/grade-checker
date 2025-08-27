@@ -1,6 +1,6 @@
 """
 Poway Unified School District Grade Portal Checker
-Automates grade checking for student portals using Playwright
+Uses browser-use with secure credential handling
 """
 
 import asyncio
@@ -10,9 +10,9 @@ from datetime import datetime
 from pathlib import Path
 import yaml
 from dotenv import load_dotenv
-from playwright.async_api import async_playwright, Page
 import pandas as pd
 from tabulate import tabulate
+from browser_use import Agent
 
 # Load environment variables
 load_dotenv()
@@ -25,6 +25,7 @@ class PowayGradeChecker:
         # Load credentials from .env
         self.username = os.getenv('POWAY_USERNAME')
         self.password = os.getenv('POWAY_PASSWORD')
+        self.openai_api_key = os.getenv('OPENAI_API_KEY')
         
         # Portal URLs
         self.base_url = "https://sis.powayusd.com"
@@ -37,6 +38,15 @@ class PowayGradeChecker:
         
         if not self.username or not self.password:
             raise ValueError("Please set POWAY_USERNAME and POWAY_PASSWORD in .env file")
+        
+        if not self.openai_api_key:
+            print("WARNING: No OpenAI API key found. Browser-use will try to use default settings.")
+        
+        # Show credential info (safely)
+        print(f"Username: {self.username}")
+        print(f"Password: {'*' * len(self.password)} ({len(self.password)} characters)")
+        if '$' in self.password or '*' in self.password or '!' in self.password:
+            print("Note: Password contains special characters - will handle carefully")
     
     def load_config(self, config_file):
         """Load configuration from YAML file"""
@@ -49,122 +59,6 @@ class PowayGradeChecker:
         
         with open(config_path, 'r') as f:
             return yaml.safe_load(f)
-    
-    async def login(self, page: Page) -> bool:
-        """Handle the login process"""
-        try:
-            print("Navigating to login page...")
-            await page.goto(self.login_url, wait_until='networkidle')
-            
-            # Wait for login form
-            await page.wait_for_selector('#Username', timeout=10000)
-            
-            print("Entering credentials...")
-            # Fill in username
-            await page.fill('#Username', self.username)
-            
-            # Fill in password
-            await page.fill('#Password', self.password)
-            
-            # Click login button
-            print("Logging in...")
-            await page.click('button[type="submit"], input[type="submit"], #LoginButton')
-            
-            # Wait for navigation or specific element that appears after login
-            await page.wait_for_load_state('networkidle')
-            
-            # Check if login was successful by looking for logout button or user menu
-            try:
-                await page.wait_for_selector('#Logout, .user-menu, #UserName', timeout=5000)
-                print("Login successful!")
-                return True
-            except:
-                print("Login may have failed - continuing anyway...")
-                return True
-                
-        except Exception as e:
-            print(f"Login error: {e}")
-            return False
-    
-    async def extract_grades(self, page: Page, student: Dict) -> Dict[str, Any]:
-        """Extract grade information from a student's grade page"""
-        try:
-            student_name = student.get('name', 'Unknown Student')
-            url = student.get('grade_url')
-            print(f"\nNavigating to {student_name} grades...")
-            await page.goto(url, wait_until='networkidle')
-            
-            # Wait for grade table to load
-            await page.wait_for_selector('.grade-table, .gradebook-table, table', timeout=10000)
-            
-            grades_data = {
-                'student': student_name,
-                'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                'courses': []
-            }
-            
-            # Try multiple possible selectors for grade tables
-            selectors = [
-                'table.gradebook-table tr',
-                'table.grade-table tr',
-                '.course-grade-row',
-                'table tr.course-row',
-                'table tbody tr'
-            ]
-            
-            rows = None
-            for selector in selectors:
-                rows = await page.query_selector_all(selector)
-                if rows:
-                    print(f"Found {len(rows)} grade rows using selector: {selector}")
-                    break
-            
-            if not rows:
-                print("Could not find grade table rows")
-                return grades_data
-            
-            # Extract grade information from each row
-            for row in rows:
-                try:
-                    # Try to extract course name and grade
-                    course_name = await row.evaluate(
-                        '''(el) => {
-                            const td = el.querySelector('td:nth-child(1), .course-name, td.course');
-                            return td ? td.textContent.trim() : null;
-                        }'''
-                    )
-                    
-                    grade = await row.evaluate(
-                        '''(el) => {
-                            const td = el.querySelector('td:nth-child(2), .grade, td.grade-cell, td:last-child');
-                            return td ? td.textContent.trim() : null;
-                        }'''
-                    )
-                    
-                    if course_name and grade:
-                        # Skip header rows
-                        if course_name.lower() not in ['course', 'class', 'subject']:
-                            grades_data['courses'].append({
-                                'course': course_name,
-                                'grade': grade,
-                                'percentage': self.extract_percentage(grade)
-                            })
-                
-                except Exception as e:
-                    continue
-            
-            print(f"Extracted {len(grades_data['courses'])} courses for {student_name}")
-            return grades_data
-            
-        except Exception as e:
-            student_name = student.get('name', 'Unknown Student')
-            print(f"Error extracting grades for {student_name}: {e}")
-            return {
-                'student': student_name,
-                'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                'courses': [],
-                'error': str(e)
-            }
     
     def extract_percentage(self, grade_text: str) -> float:
         """Extract percentage from grade text"""
@@ -189,6 +83,52 @@ class PowayGradeChecker:
         
         return 0
     
+    def parse_grades_result(self, result: str) -> Dict[str, List[Dict]]:
+        """Parse the grades from agent result into a dictionary by student"""
+        all_student_grades = {}
+        lines = result.split('\n')
+        current_student = None
+        
+        for line in lines:
+            # Check if this line contains a student name
+            for student in self.students:
+                if student['name'].lower() in line.lower():
+                    current_student = student['name']
+                    all_student_grades[current_student] = []
+                    break
+            
+            # If we have a current student and the line looks like a grade
+            if current_student and (':' in line or '-' in line):
+                # Try to extract course name and grade
+                line = line.strip()
+                if not line:
+                    continue
+                    
+                # Try colon separator first
+                if ':' in line:
+                    parts = line.split(':', 1)
+                elif '-' in line:
+                    parts = line.split('-', 1)
+                else:
+                    continue
+                
+                if len(parts) >= 2:
+                    course = parts[0].strip()
+                    grade = parts[1].strip() if len(parts) > 1 else ''
+                    
+                    # Clean up course name - remove bullets, numbers, etc.
+                    course = course.lstrip('•-*0123456789. ')
+                    
+                    # Skip if course name is empty or looks like a header
+                    if course and course.lower() not in ['course', 'class', 'subject', 'grade', 'score', '']:
+                        all_student_grades[current_student].append({
+                            'course': course,
+                            'grade': grade,
+                            'percentage': self.extract_percentage(grade)
+                        })
+        
+        return all_student_grades
+    
     def generate_summary(self, all_grades: List[Dict]) -> None:
         """Generate and print a summary table of grades"""
         print("\n" + "="*60)
@@ -212,8 +152,8 @@ class PowayGradeChecker:
             df = pd.DataFrame(student_data['courses'])
             
             # Calculate GPA estimate (simplified)
-            if 'percentage' in df.columns:
-                avg_percentage = df['percentage'].mean()
+            if 'percentage' in df.columns and df['percentage'].sum() > 0:
+                avg_percentage = df[df['percentage'] > 0]['percentage'].mean()
                 gpa_estimate = self.calculate_gpa(avg_percentage)
                 
                 # Display table
@@ -268,53 +208,111 @@ class PowayGradeChecker:
     
     async def run(self):
         """Main execution function"""
-        print("Starting Poway USD Grade Checker...")
-        print(f"Checking grades for {len(self.students)} student(s)")
+        print("\nStarting Poway USD Grade Checker with AI Agent...")
+        print(f"Checking grades for {len(self.students)} student(s)\n")
         
-        # Configure browser from config file
-        browser_settings = self.config.get('browser', {})
+        all_grades = []
         
-        async with async_playwright() as p:
-            # Launch browser
-            browser = await p.chromium.launch(
-                headless=browser_settings.get('headless', False)
+        try:
+            # Create the task with careful credential handling
+            # We'll use a two-phase approach: login first, then grades
+            
+            print("Phase 1: Logging into the portal...")
+            login_task = f"""
+            Navigate to this URL: {self.login_url}
+            
+            Find and fill the login form:
+            1. Locate the username/email input field (might have id="Username" or similar)
+            2. Type this username exactly: {self.username}
+            3. Locate the password input field (might have id="Password" or similar)  
+            4. Type the password character by character. The password has {len(self.password)} characters.
+            5. Find and click the login/submit button
+            
+            After clicking login, wait for the page to load completely.
+            Verify you are logged in by checking if the page has changed from the login page.
+            
+            If login fails, try again with the exact credentials provided.
+            """
+            
+            # Create agent for login
+            print("Launching browser agent for login...")
+            agent = Agent(
+                task=login_task,
+                max_actions_per_step=20,
             )
             
-            try:
-                # Create new page
-                page = await browser.new_page()
-                
-                # Login
-                if not await self.login(page):
-                    print("Failed to login. Please check credentials.")
-                    return
-                
-                # Extract grades for each student
-                all_grades = []
-                grade_settings = self.config.get('grade_checking', {})
-                delay = grade_settings.get('delay_between_students', 2)
-                
-                for student in self.students:
-                    grades = await self.extract_grades(page, student)
-                    all_grades.append(grades)
-                    
-                    # Delay between requests
-                    if student != self.students[-1]:  # Don't delay after last student
-                        await asyncio.sleep(delay)
-                
-                # Generate summary
-                self.generate_summary(all_grades)
-                
-                # Save to CSV if enabled
-                if grade_settings.get('save_csv', True):
-                    self.save_to_csv(all_grades)
-                
-            except Exception as e:
-                print(f"Error during execution: {e}")
+            login_result = await agent.run()
+            print(f"Login phase completed: {login_result[:200]}...")
             
-            finally:
-                await browser.close()
-                print("\nGrade checking complete!")
+            # Now extract grades
+            print("\nPhase 2: Extracting grades for each student...")
+            
+            grades_task = """
+            You are already logged into the student portal.
+            Now visit each of these student grade URLs and extract their grades:
+            
+            """
+            
+            for student in self.students:
+                grades_task += f"""
+            Student: {student['name']}
+            URL: {student['grade_url']}
+            - Navigate to this URL
+            - Find the grade table (usually contains course names and letter grades)
+            - Extract all courses and their grades
+            - Format as "Course Name: Grade" (one per line)
+            
+            """
+            
+            grades_task += """
+            Return all results organized by student name.
+            Make sure to get grades for ALL students listed above.
+            """
+            
+            print("Extracting grades from portal...")
+            agent = Agent(
+                task=grades_task,
+                max_actions_per_step=30,
+            )
+            
+            result = await agent.run()
+            
+            print("\n" + "="*60)
+            print("GRADES EXTRACTED:")
+            print("="*60)
+            print(result)
+            print("="*60 + "\n")
+            
+            # Parse the results
+            student_grades = self.parse_grades_result(result)
+            
+            # Create structured data for each student
+            for student in self.students:
+                student_name = student['name']
+                grades = student_grades.get(student_name, [])
+                
+                all_grades.append({
+                    'student': student_name,
+                    'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                    'courses': grades,
+                    'error': None if grades else 'No grades found in output'
+                })
+            
+            # Generate summary
+            self.generate_summary(all_grades)
+            
+            # Save to CSV if enabled
+            grade_settings = self.config.get('grade_checking', {})
+            if grade_settings.get('save_csv', True):
+                self.save_to_csv(all_grades)
+            
+        except Exception as e:
+            print(f"Error during execution: {e}")
+            import traceback
+            traceback.print_exc()
+        
+        finally:
+            print("\nGrade checking complete!")
     
     def save_to_csv(self, all_grades: List[Dict]) -> None:
         """Save grades to CSV files"""
@@ -326,7 +324,7 @@ class PowayGradeChecker:
         csv_dir.mkdir(exist_ok=True)
         
         for student_data in all_grades:
-            if student_data['courses']:
+            if student_data.get('courses'):
                 filename = csv_dir / f"grades_{student_data['student'].replace(' ', '_')}_{timestamp}.csv"
                 df = pd.DataFrame(student_data['courses'])
                 df.to_csv(filename, index=False)
@@ -340,4 +338,4 @@ async def main():
     await checker.run()
 
 if __name__ == "__main__":
-    asyncio.run(main()
+    asyncio.run(main())

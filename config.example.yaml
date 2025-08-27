@@ -1,0 +1,29 @@
+# Grade Checker Configuration
+# Copy this file to config.yaml and update with your actual settings
+
+# Browser Configuration
+browser:
+  headless: false  # Set to true to run without browser window
+  timeout: 30000  # Timeout in milliseconds
+  disable_security: true  # May be needed for some school portals
+  
+# Student Information
+# Replace with your actual student GUIDs from the portal URLs
+students:
+  - name: "Student 1"
+    grade_url: "https://sis.powayusd.com/PXP2_Gradebook.aspx?AGU=1&studentGU=XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX"
+  
+  - name: "Student 2"
+    grade_url: "https://sis.powayusd.com/PXP2_Gradebook.aspx?AGU=0&studentGU=YYYYYYYY-YYYY-YYYY-YYYY-YYYYYYYYYYYY"
+
+# Grade Checking Settings
+grade_checking:
+  delay_between_students: 2  # Seconds to wait between checking each student
+  save_csv: true  # Save grades to CSV files
+  csv_directory: "./grades"  # Directory to save CSV files (will be created if doesn't exist)
+
+# Notification Thresholds (optional - for future enhancement)
+notifications:
+  enabled: false
+  grade_drop_threshold: 5  # Alert if grade drops by this percentage
+  low_grade_threshold: 70  # Alert if any grade falls below this
